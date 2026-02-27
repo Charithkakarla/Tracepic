@@ -17,7 +17,7 @@ tika>=2.6.0
 
 # --- AI / Vision ---
 ultralytics==8.0.206
-google-cloud-vision>=3.5.0
+transformers>=4.36.0
 
 # --- OCR ---
 pytesseract==0.3.10
@@ -43,6 +43,9 @@ python-dotenv==1.0.0
 httpx==0.25.2
 aiofiles==23.2.1
 loguru==0.7.2
+
+# --- PDF Generation ---
+reportlab>=4.0.0
 
 # --- Optional: Graph DB ---
 # neo4j==5.14.0

@@ -149,91 +149,229 @@ async def export_report_pdf(
 
 def _build_pdf(report: dict) -> bytes:
     """
-    Build a minimal PDF from the report data.
-    Uses raw PDF spec to avoid requiring external libraries like reportlab.
+    Build a professionally-formatted PDF using reportlab.
+
+    Sections:
+      1. Title + meta
+      2. Session overview stats
+      3. Executive summary
+      4. Per-image structured intelligence
+      5. Movement analysis
+      6. Confidence assessment
+      7. Locations & recommendations
     """
+    try:
+        return _build_pdf_reportlab(report)
+    except ImportError:
+        logger.warning("reportlab not installed – falling back to minimal PDF")
+        return _build_pdf_fallback(report)
+
+
+def _build_pdf_reportlab(report: dict) -> bytes:
+    """Generate a rich PDF with reportlab."""
+    import io as _io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable,
+    )
+
+    buf = _io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4,
+        leftMargin=20 * mm, rightMargin=20 * mm,
+        topMargin=20 * mm, bottomMargin=20 * mm,
+    )
+
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        "SectionHead", parent=styles["Heading2"],
+        fontSize=13, textColor=HexColor("#3b82f6"),
+        spaceAfter=6, spaceBefore=14,
+    ))
+    styles.add(ParagraphStyle(
+        "SubHead", parent=styles["Heading3"],
+        fontSize=10, textColor=HexColor("#60a5fa"),
+        spaceAfter=4, spaceBefore=8,
+    ))
+    styles.add(ParagraphStyle(
+        "Body", parent=styles["Normal"],
+        fontSize=9, leading=13, textColor=HexColor("#e5e7eb"),
+    ))
+    styles.add(ParagraphStyle(
+        "SmallGray", parent=styles["Normal"],
+        fontSize=8, textColor=HexColor("#9ca3af"),
+    ))
+
+    story = []
+
+    # ── Title ────────────────────────────────────────────
+    story.append(Paragraph("GEOTRACE INTELLIGENCE REPORT", styles["Title"]))
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        f"Report ID: {report.get('report_id', 'N/A')} &nbsp;|&nbsp; "
+        f"Session: {report.get('session_id', 'N/A')} &nbsp;|&nbsp; "
+        f"Generated: {report.get('generated_at', 'N/A')}",
+        styles["SmallGray"],
+    ))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=HexColor("#374151")))
+    story.append(Spacer(1, 8))
+
+    # ── Session overview stats ───────────────────────────
+    analyses = report.get("image_analyses", [])
+    total = len(analyses)
+    gps = sum(1 for a in analyses if a.get("has_gps"))
+    ai = sum(1 for a in analyses if not a.get("has_gps") and a.get("method") != "failed")
+    unknown = total - gps - ai
+    avg_conf = round(sum(a.get("confidence_score", 0) for a in analyses) / max(total, 1) * 100, 1)
+    mov = report.get("movement_analysis", {})
+    paths = mov.get("segments_count", 0) if mov.get("detected") else 0
+
+    story.append(Paragraph("SESSION OVERVIEW", styles["SectionHead"]))
+    stat_data = [
+        ["Total Images", "GPS Found", "AI Inferred", "Not Determinable", "Avg Confidence", "Paths"],
+        [str(total), str(gps), str(ai), str(unknown), f"{avg_conf}%", str(paths)],
+    ]
+    stat_table = Table(stat_data, colWidths=[80, 70, 70, 95, 85, 50])
+    stat_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), HexColor("#1f2937")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), HexColor("#9ca3af")),
+        ("TEXTCOLOR", (0, 1), (-1, 1), HexColor("#ffffff")),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("GRID", (0, 0), (-1, -1), 0.3, HexColor("#374151")),
+    ]))
+    story.append(stat_table)
+    story.append(Spacer(1, 10))
+
+    # ── Executive summary ────────────────────────────────
+    story.append(Paragraph("EXECUTIVE SUMMARY", styles["SectionHead"]))
+    story.append(Paragraph(report.get("executive_summary", "N/A"), styles["Body"]))
+    story.append(Spacer(1, 6))
+
+    # ── Per-image structured intelligence ────────────────
+    story.append(Paragraph("STRUCTURED INTELLIGENCE REPORT", styles["SectionHead"]))
+    for img in analyses:
+        story.append(Paragraph(
+            f"<b>#{img.get('order', '?')} — {img.get('filename', 'unknown')}</b>",
+            styles["SubHead"],
+        ))
+
+        # Location
+        loc_addr = img.get("location_address", "Not determinable")
+        story.append(Paragraph(f"<b>Location:</b> {loc_addr}", styles["Body"]))
+        if not img.get("has_gps"):
+            reasons = ["GPS metadata missing"]
+            if not img.get("landmark_detected"):
+                reasons.append("No recognizable landmarks")
+            if "ocr" not in (img.get("signals_used") or []):
+                reasons.append("No readable text or symbols")
+            story.append(Paragraph(
+                "<b>Reason:</b> " + "; ".join(reasons), styles["SmallGray"],
+            ))
+
+        # Time
+        story.append(Paragraph(
+            f"<b>Captured on:</b> {img.get('datetime', 'Unknown')} &nbsp;|&nbsp; "
+            f"<b>Source:</b> {'EXIF metadata' if img.get('has_gps') else 'AI inference'}",
+            styles["Body"],
+        ))
+
+        # Confidence
+        conf_pct = f"{img.get('confidence_score', 0) * 100:.1f}%"
+        conf_lvl = (img.get("confidence_level") or "none").upper()
+        story.append(Paragraph(
+            f"<b>Confidence:</b> {conf_pct} ({conf_lvl}) &nbsp;|&nbsp; "
+            f"<b>Method:</b> {img.get('method', 'N/A')} &nbsp;|&nbsp; "
+            f"<b>Signals:</b> {', '.join(img.get('signals_used') or ['None'])}",
+            styles["Body"],
+        ))
+
+        # Context
+        story.append(Paragraph(f"<b>Camera:</b> {img.get('camera', 'Unknown')}", styles["Body"]))
+        if img.get("gps_latitude"):
+            story.append(Paragraph(
+                f"<b>Coordinates:</b> {img['gps_latitude']:.5f}, {img['gps_longitude']:.5f}",
+                styles["Body"],
+            ))
+        if img.get("landmark_detected"):
+            story.append(Paragraph(
+                f"<b>Landmark:</b> {img['landmark_detected']}", styles["Body"],
+            ))
+        story.append(Spacer(1, 6))
+
+    # ── Movement analysis ────────────────────────────────
+    story.append(Paragraph("MOVEMENT ANALYSIS", styles["SectionHead"]))
+    story.append(Paragraph(mov.get("summary", "N/A"), styles["Body"]))
+    if mov.get("detected"):
+        story.append(Paragraph(
+            f"Distance: {mov.get('total_distance_km', 0):.1f} km &nbsp;|&nbsp; "
+            f"Time span: {mov.get('time_span_hours', 'N/A')} hrs &nbsp;|&nbsp; "
+            f"Travel modes: {', '.join(mov.get('travel_modes', ['N/A']))}",
+            styles["Body"],
+        ))
+    story.append(Spacer(1, 6))
+
+    # ── Confidence assessment ────────────────────────────
+    conf = report.get("confidence_assessment", {})
+    story.append(Paragraph("CONFIDENCE ASSESSMENT", styles["SectionHead"]))
+    story.append(Paragraph(
+        f"Average: {conf.get('average', 0):.0%} &nbsp;|&nbsp; "
+        f"Range: {conf.get('min', 0):.0%} – {conf.get('max', 0):.0%} &nbsp;|&nbsp; "
+        f"Level: {(conf.get('level') or 'N/A').upper()}",
+        styles["Body"],
+    ))
+    story.append(Spacer(1, 6))
+
+    # ── Locations ────────────────────────────────────────
+    locs = report.get("locations_identified", [])
+    if locs:
+        story.append(Paragraph("LOCATIONS IDENTIFIED", styles["SectionHead"]))
+        for loc in locs:
+            story.append(Paragraph(f"• {loc.get('address', 'Unknown')}", styles["Body"]))
+        story.append(Spacer(1, 6))
+
+    # ── Recommendations ──────────────────────────────────
+    recs = report.get("recommendations", [])
+    if recs:
+        story.append(Paragraph("RECOMMENDATIONS", styles["SectionHead"]))
+        for r in recs:
+            story.append(Paragraph(f"• {r}", styles["Body"]))
+
+    story.append(Spacer(1, 20))
+    story.append(HRFlowable(width="100%", thickness=0.3, color=HexColor("#374151")))
+    story.append(Paragraph("— End of Report —", styles["SmallGray"]))
+
+    doc.build(story)
+    return buf.getvalue()
+
+
+def _build_pdf_fallback(report: dict) -> bytes:
+    """Generate a minimal valid PDF file from plain text (no external deps)."""
     lines = []
     lines.append("GEOTRACE INTELLIGENCE REPORT")
     lines.append(f"Report ID: {report.get('report_id', 'N/A')}")
     lines.append(f"Session: {report.get('session_id', 'N/A')}")
     lines.append(f"Generated: {report.get('generated_at', 'N/A')}")
     lines.append("")
-    lines.append("=" * 60)
     lines.append("EXECUTIVE SUMMARY")
-    lines.append("=" * 60)
     lines.append(report.get("executive_summary", "N/A"))
     lines.append("")
-
-    lines.append(f"Images Analyzed: {report.get('images_analyzed', 0)}")
-    lines.append(f"Images with GPS: {report.get('images_with_gps', 0)}")
-    lines.append(f"Images with Landmarks: {report.get('images_with_landmarks', 0)}")
-    lines.append("")
-
-    lines.append("=" * 60)
-    lines.append("IMAGE ANALYSES")
-    lines.append("=" * 60)
     for img in report.get("image_analyses", []):
-        lines.append(f"\n  #{img.get('order', '?')} - {img.get('filename', 'unknown')}")
-        lines.append(f"    Method: {img.get('method', 'N/A')}")
-        lines.append(f"    Location: {img.get('location_address', 'Unknown')}")
-        lines.append(f"    GPS: {img.get('gps_latitude', 'N/A')}, {img.get('gps_longitude', 'N/A')}")
-        lines.append(f"    Camera: {img.get('camera', 'Unknown')}")
-        lines.append(f"    Date: {img.get('datetime', 'Unknown')}")
-        lines.append(f"    Confidence: {img.get('confidence_score', 0):.0%} ({img.get('confidence_level', 'N/A')})")
-        if img.get('landmark_detected'):
-            lines.append(f"    Landmark: {img['landmark_detected']}")
-    lines.append("")
-
-    mov = report.get("movement_analysis", {})
-    lines.append("=" * 60)
-    lines.append("MOVEMENT ANALYSIS")
-    lines.append("=" * 60)
-    lines.append(mov.get("summary", "N/A"))
-    if mov.get("detected"):
-        lines.append(f"  Total Distance: {mov.get('total_distance_km', 0):.1f} km")
-        if mov.get("time_span_hours"):
-            lines.append(f"  Time Span: {mov['time_span_hours']:.1f} hours")
-        if mov.get("travel_modes"):
-            lines.append(f"  Travel Modes: {', '.join(mov['travel_modes'])}")
-    lines.append("")
-
-    conf = report.get("confidence_assessment", {})
-    lines.append("=" * 60)
-    lines.append("CONFIDENCE ASSESSMENT")
-    lines.append("=" * 60)
-    lines.append(f"  Average: {conf.get('average', 0):.0%}")
-    lines.append(f"  Range: {conf.get('min', 0):.0%} - {conf.get('max', 0):.0%}")
-    lines.append(f"  Level: {conf.get('level', 'N/A').upper()}")
-    lines.append("")
-
-    locs = report.get("locations_identified", [])
-    if locs:
-        lines.append("=" * 60)
-        lines.append("LOCATIONS IDENTIFIED")
-        lines.append("=" * 60)
-        for loc in locs:
-            lines.append(f"  - {loc.get('address', 'Unknown')}")
+        lines.append(f"#{img.get('order','?')} {img.get('filename','unknown')}")
+        lines.append(f"  Location: {img.get('location_address','Unknown')}")
+        lines.append(f"  Confidence: {img.get('confidence_score',0):.0%}")
         lines.append("")
-
-    recs = report.get("recommendations", [])
-    if recs:
-        lines.append("=" * 60)
-        lines.append("RECOMMENDATIONS")
-        lines.append("=" * 60)
-        for r in recs:
-            lines.append(f"  * {r}")
+    mov = report.get("movement_analysis", {})
+    lines.append("MOVEMENT: " + mov.get("summary", "N/A"))
     lines.append("")
     lines.append("--- End of Report ---")
-
     text = "\n".join(lines)
 
-    # Build a minimal valid PDF with the text content
-    return _text_to_pdf(text)
-
-
-def _text_to_pdf(text: str) -> bytes:
-    """Generate a minimal valid PDF file from plain text."""
-    # Split text into lines, handle page breaks every ~50 lines
     all_lines = text.split("\n")
     page_size = 50
     pages_text = []

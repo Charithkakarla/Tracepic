@@ -1,271 +1,163 @@
 """
-GeoTrace Intelligence - Landmark Detector (OpenCV + PyTorch)
+GeoTrace Intelligence - Landmark Detector  (CLIP-powered)
 
-Uses local deep learning models for landmark/place detection:
-- ResNet50 (ImageNet) for object & place classification
-- OpenCV for visual feature analysis
-- No cloud API required — runs entirely offline
+Uses OpenAI CLIP (ViT-B/32) for **zero-shot** landmark and place-type
+detection.  Instead of being limited to ~1000 ImageNet classes, CLIP can
+be queried with *any* natural-language description — including specific
+world-famous landmarks, cultural objects, and transport modes — making it
+vastly more useful for geolocation intelligence.
+
+The module still keeps OpenCV visual-feature analysis as a secondary
+signal for edge density, sky presence, and dominant colour ratios.
 """
 
 from typing import Dict, Any, Optional, List
 
 from app.utils.logger import logger
 
-# ---------- Lazy-loaded ML imports ----------
-_MODEL = None
-_WEIGHTS = None
-_PREPROCESS = None
-_CATEGORIES = None
 
+# ── CLIP prompt banks ───────────────────────────────────────────
+# Each prompt is "a photo of <thing>" (CLIP-recommended prefix).
+# Attached metadata tells the agent where on Earth that thing implies.
 
-def _load_model():
-    """Lazy-load the ResNet50 model on first use."""
-    global _MODEL, _WEIGHTS, _PREPROCESS, _CATEGORIES
-    if _MODEL is not None:
-        return
+LANDMARK_PROMPTS: List[Dict[str, Any]] = [
+    # Iconic world landmarks
+    {"prompt": "a photo of the Eiffel Tower in Paris",      "type": "Eiffel Tower",       "context": "Paris, France",                  "weight": 0.90},
+    {"prompt": "a photo of the Colosseum in Rome",          "type": "Colosseum",          "context": "Rome, Italy",                    "weight": 0.90},
+    {"prompt": "a photo of the Statue of Liberty",          "type": "Statue of Liberty",  "context": "New York City, USA",             "weight": 0.90},
+    {"prompt": "a photo of the Taj Mahal",                  "type": "Taj Mahal",          "context": "Agra, India",                    "weight": 0.90},
+    {"prompt": "a photo of the Great Wall of China",        "type": "Great Wall",         "context": "China",                          "weight": 0.90},
+    {"prompt": "a photo of Big Ben and the Houses of Parliament", "type": "Big Ben",      "context": "London, United Kingdom",         "weight": 0.90},
+    {"prompt": "a photo of the Sydney Opera House",         "type": "Sydney Opera House", "context": "Sydney, Australia",               "weight": 0.90},
+    {"prompt": "a photo of the Pyramids of Giza",           "type": "Pyramids of Giza",   "context": "Giza, Egypt",                    "weight": 0.90},
+    {"prompt": "a photo of the Golden Gate Bridge",         "type": "Golden Gate Bridge", "context": "San Francisco, USA",             "weight": 0.85},
+    {"prompt": "a photo of Christ the Redeemer statue",     "type": "Christ the Redeemer","context": "Rio de Janeiro, Brazil",         "weight": 0.90},
+    {"prompt": "a photo of Machu Picchu ruins",             "type": "Machu Picchu",       "context": "Cusco Region, Peru",             "weight": 0.90},
+    {"prompt": "a photo of Mount Fuji in Japan",            "type": "Mount Fuji",         "context": "Japan",                          "weight": 0.85},
+    {"prompt": "a photo of the Sagrada Familia cathedral",  "type": "Sagrada Familia",    "context": "Barcelona, Spain",               "weight": 0.88},
+    {"prompt": "a photo of the Burj Khalifa skyscraper",    "type": "Burj Khalifa",       "context": "Dubai, UAE",                     "weight": 0.88},
+    {"prompt": "a photo of the Leaning Tower of Pisa",      "type": "Leaning Tower",      "context": "Pisa, Italy",                    "weight": 0.88},
+    {"prompt": "a photo of Angkor Wat temple",              "type": "Angkor Wat",         "context": "Siem Reap, Cambodia",            "weight": 0.88},
+    {"prompt": "a photo of the Kremlin in Moscow",          "type": "Kremlin",            "context": "Moscow, Russia",                 "weight": 0.85},
+    {"prompt": "a photo of the Parthenon in Athens",        "type": "Parthenon",          "context": "Athens, Greece",                 "weight": 0.88},
+    {"prompt": "a photo of Petra carved in rock",           "type": "Petra",              "context": "Jordan",                         "weight": 0.88},
+    {"prompt": "a photo of the Brandenburg Gate",           "type": "Brandenburg Gate",   "context": "Berlin, Germany",                "weight": 0.85},
 
-    import torch
-    import torchvision.models as models
+    # Religious / historic building types
+    {"prompt": "a photo of a Gothic cathedral",             "type": "gothic cathedral",   "context": "European city",                  "weight": 0.65},
+    {"prompt": "a photo of a mosque with minarets",         "type": "mosque",             "context": "Islamic cultural region",        "weight": 0.70},
+    {"prompt": "a photo of a Buddhist temple or pagoda",    "type": "Buddhist temple",    "context": "East / Southeast Asian region",  "weight": 0.70},
+    {"prompt": "a photo of a Hindu temple with carvings",   "type": "Hindu temple",       "context": "South Asian region",             "weight": 0.70},
+    {"prompt": "a photo of a Shinto torii gate",            "type": "torii gate",         "context": "Japan",                          "weight": 0.80},
+    {"prompt": "a photo of a castle with towers",           "type": "castle",             "context": "European or historic region",    "weight": 0.65},
+    {"prompt": "a photo of a stupa or pagoda",              "type": "stupa",              "context": "Southeast / East Asian region",  "weight": 0.70},
 
-    _WEIGHTS = models.ResNet50_Weights.IMAGENET1K_V2
-    _MODEL = models.resnet50(weights=_WEIGHTS)
-    _MODEL.eval()
-    _PREPROCESS = _WEIGHTS.transforms()
-    _CATEGORIES = _WEIGHTS.meta["categories"]
-    logger.info(f"🧠 ResNet50 loaded ({len(_CATEGORIES)} classes)")
-
-
-# ---------- ImageNet classes → landmark/place mappings ----------
-LANDMARK_CLASSES = {
-    # Religious / Historical
-    "church": {"type": "church", "context": "city/town with churches", "weight": 0.70},
-    "mosque": {"type": "mosque", "context": "region with mosques", "weight": 0.70},
-    "monastery": {"type": "monastery", "context": "historic or mountainous area", "weight": 0.70},
-    "stupa": {"type": "stupa/pagoda", "context": "Southeast/East Asian region", "weight": 0.75},
-    "altar": {"type": "altar/temple interior", "context": "religious site", "weight": 0.55},
-
-    # Monumental / Government
-    "castle": {"type": "castle", "context": "European or historic region", "weight": 0.75},
-    "palace": {"type": "palace", "context": "capital or historic city", "weight": 0.75},
-    "triumphal arch": {"type": "triumphal arch", "context": "European capital (Paris, Rome, etc.)", "weight": 0.80},
-    "obelisk": {"type": "obelisk/monument", "context": "capital city or historic site", "weight": 0.75},
-    "dome": {"type": "domed building", "context": "major city landmark", "weight": 0.65},
-    "prison": {"type": "prison/fortress", "context": "historic fortification area", "weight": 0.50},
-
-    # Infrastructure
-    "steel arch bridge": {"type": "steel arch bridge", "context": "major river crossing, industrial city", "weight": 0.65},
-    "suspension bridge": {"type": "suspension bridge", "context": "major bridge landmark (SF, NY, etc.)", "weight": 0.75},
-    "dam": {"type": "dam", "context": "river valley / hydroelectric area", "weight": 0.60},
-    "pier": {"type": "pier/wharf", "context": "coastal or harbor area", "weight": 0.60},
-    "water tower": {"type": "water tower", "context": "midwestern USA or rural town", "weight": 0.45},
-    "beacon": {"type": "lighthouse/beacon", "context": "coastal area", "weight": 0.65},
-
-    # Cultural
-    "library": {"type": "library", "context": "educational/cultural area", "weight": 0.50},
-    "cinema": {"type": "cinema/theater", "context": "urban commercial area", "weight": 0.40},
-    "fountain": {"type": "fountain", "context": "city plaza or park", "weight": 0.55},
-
-    # Rural / Agricultural
-    "barn": {"type": "barn", "context": "farmland / rural area", "weight": 0.50},
-    "cliff dwelling": {"type": "cliff dwelling", "context": "Southwest USA / ancient ruins", "weight": 0.80},
-    "bell cote": {"type": "bell tower", "context": "European village or church", "weight": 0.60},
+    # Infrastructure / transport
+    {"prompt": "a photo of a large suspension bridge",      "type": "suspension bridge",  "context": "major river or bay crossing",    "weight": 0.60},
+    {"prompt": "a photo of a modern skyscraper skyline",    "type": "skyscraper skyline", "context": "major global city",              "weight": 0.55},
+    {"prompt": "a photo of a lighthouse on a cliff",        "type": "lighthouse",         "context": "coastal area",                   "weight": 0.65},
+    {"prompt": "a photo of a dam across a river",           "type": "dam",                "context": "river valley or hydroelectric area", "weight": 0.55},
+    {"prompt": "a photo of a windmill",                     "type": "windmill",           "context": "Netherlands or rural Europe",    "weight": 0.65},
 
     # Natural landmarks
-    "cliff": {"type": "cliff", "context": "coastal or mountainous terrain", "weight": 0.55},
-    "volcano": {"type": "volcano", "context": "volcanic region (Pacific Ring, etc.)", "weight": 0.75},
-    "valley": {"type": "valley", "context": "mountainous or river valley region", "weight": 0.50},
-    "alp": {"type": "alpine landscape", "context": "European Alps / high mountain area", "weight": 0.65},
-    "lakeside": {"type": "lakeside", "context": "lake region", "weight": 0.50},
-    "seashore": {"type": "seashore/beach", "context": "coastal area", "weight": 0.55},
-    "promontory": {"type": "promontory/headland", "context": "coastal cliff area", "weight": 0.60},
-    "sandbar": {"type": "sandbar", "context": "tropical or coastal area", "weight": 0.50},
-    "coral reef": {"type": "coral reef", "context": "tropical waters", "weight": 0.65},
-    "geyser": {"type": "geyser", "context": "geothermal area (Yellowstone, Iceland, etc.)", "weight": 0.80},
+    {"prompt": "a photo of a volcano",                      "type": "volcano",            "context": "volcanic region (Pacific Ring, etc.)", "weight": 0.70},
+    {"prompt": "a photo of a glacier",                      "type": "glacier",            "context": "arctic or alpine region",        "weight": 0.65},
+    {"prompt": "a photo of a coral reef underwater",        "type": "coral reef",         "context": "tropical waters",                "weight": 0.60},
+    {"prompt": "a photo of a waterfall in a jungle",        "type": "waterfall",          "context": "tropical or mountainous region", "weight": 0.55},
+    {"prompt": "a photo of a canyon with red rock",         "type": "canyon",             "context": "American Southwest or arid area","weight": 0.65},
+    {"prompt": "a photo of sand dunes in a desert",         "type": "sand dunes",         "context": "Sahara, Arabian, or Namib desert","weight": 0.60},
+]
 
-    # Urban / Commercial
-    "barbershop": {"type": "barbershop", "context": "urban commercial district", "weight": 0.30},
-    "grocery store": {"type": "grocery store", "context": "urban/suburban area", "weight": 0.25},
-    "restaurant": {"type": "restaurant", "context": "commercial area", "weight": 0.25},
-    "bookshop": {"type": "bookshop", "context": "urban cultural area", "weight": 0.25},
-    "butcher shop": {"type": "butcher shop", "context": "market area", "weight": 0.25},
-    "tobacco shop": {"type": "tobacco shop", "context": "European street/market", "weight": 0.30},
-    "shoe shop": {"type": "shoe shop", "context": "commercial district", "weight": 0.25},
-    "toyshop": {"type": "toy shop", "context": "commercial area", "weight": 0.25},
+# Geo-hinting objects and transport
+OBJECT_PROMPTS: List[Dict[str, Any]] = [
+    {"prompt": "a photo of a gondola boat in Venice",       "hint": "Venice, Italy",                  "weight": 0.80},
+    {"prompt": "a photo of a rickshaw on a street",         "hint": "South / Southeast Asian city",   "weight": 0.75},
+    {"prompt": "a photo of a red double-decker bus",        "hint": "London, United Kingdom",         "weight": 0.80},
+    {"prompt": "a photo of a yellow taxi cab",              "hint": "New York City, USA",             "weight": 0.65},
+    {"prompt": "a photo of a tuk-tuk",                      "hint": "Thailand / Southeast Asian city","weight": 0.75},
+    {"prompt": "a photo of a bullet train",                 "hint": "Japan (Shinkansen) or Europe",   "weight": 0.80},
+    {"prompt": "a photo of a yurt on grassland",            "hint": "Central Asian steppe",           "weight": 0.80},
+    {"prompt": "a photo of a totem pole",                   "hint": "Pacific Northwest, USA/Canada",  "weight": 0.80},
+    {"prompt": "a photo of a tram or streetcar",            "hint": "Lisbon, San Francisco, or European city", "weight": 0.60},
+    {"prompt": "a photo of a camel",                        "hint": "Middle East / North Africa",     "weight": 0.60},
+    {"prompt": "a photo of an ox cart",                     "hint": "South / Southeast Asian rural area", "weight": 0.65},
+]
 
-    # Structures
-    "boathouse": {"type": "boathouse", "context": "lakeside or riverside", "weight": 0.50},
-    "greenhouse": {"type": "greenhouse", "context": "botanical garden or farm", "weight": 0.40},
-    "birdhouse": {"type": "birdhouse", "context": "garden/park area", "weight": 0.25},
-}
-
-# Objects with geographic hints
-OBJECT_GEO_HINTS = {
-    "gondola": {"hint": "Venice, Italy or ski resort", "weight": 0.80},
-    "rickshaw": {"hint": "South/Southeast Asian city", "weight": 0.75},
-    "trolleybus": {"hint": "European or Russian city", "weight": 0.60},
-    "streetcar": {"hint": "San Francisco, Lisbon, or tram city", "weight": 0.65},
-    "bullet train": {"hint": "Japan (Shinkansen) or Europe", "weight": 0.80},
-    "yurt": {"hint": "Central Asian steppe", "weight": 0.85},
-    "totem pole": {"hint": "Pacific Northwest, Native American area", "weight": 0.85},
-    "prayer rug": {"hint": "Islamic cultural region", "weight": 0.60},
-    "kimono": {"hint": "Japan", "weight": 0.70},
-    "sombrero": {"hint": "Mexico / Latin America", "weight": 0.65},
-    "canoe": {"hint": "lake or river area", "weight": 0.35},
-    "catamaran": {"hint": "tropical coastal area", "weight": 0.50},
-    "mountain bike": {"hint": "mountain/trail area", "weight": 0.35},
-    "mountain tent": {"hint": "camping / mountain area", "weight": 0.40},
-    "snowmobile": {"hint": "arctic or northern snowy region", "weight": 0.55},
-    "ox cart": {"hint": "South/Southeast Asian rural area", "weight": 0.70},
-    "plow": {"hint": "agricultural farmland", "weight": 0.40},
-    "thatched roof": {"hint": "tropical region or English countryside", "weight": 0.55},
-}
+# Combine all prompt strings for a single CLIP call
+_ALL_PROMPTS = [p["prompt"] for p in LANDMARK_PROMPTS] + [p["prompt"] for p in OBJECT_PROMPTS]
+_PROMPT_INDEX = {p["prompt"]: p for p in LANDMARK_PROMPTS + OBJECT_PROMPTS}
 
 
 class LandmarkDetector:
     """
-    Detects landmarks and place types using local deep learning models.
+    Zero-shot landmark & place-type detector powered by CLIP.
 
     Strategy:
-    1. Run ResNet50 classification to identify objects/places
-    2. Map top predictions to landmark types and geographic contexts
-    3. Analyze visual features with OpenCV for additional context
-    4. Return a confidence-scored landmark signal
+      1. Run CLIP against ~50 landmark/object prompts in one forward pass
+      2. Filter results above a threshold
+      3. Optionally run OpenCV visual-feature analysis for extra context
+      4. Return a confidence-scored landmark signal (same dict shape as before)
     """
 
-    def __init__(self):
-        self._model_loaded = False
-
-    def _ensure_model(self):
-        """Load model on first use."""
-        if not self._model_loaded:
-            try:
-                _load_model()
-                self._model_loaded = True
-            except Exception as e:
-                logger.error(f"Failed to load ResNet50 model: {e}")
+    SCORE_THRESHOLD = 0.06   # ignore CLIP scores below this
 
     async def detect(self, filepath: str) -> Optional[Dict[str, Any]]:
-        """
-        Detect landmarks/places in an image using local models.
-
-        Returns a location signal dict if landmarks or places are identified.
-        """
+        """Detect landmarks/places using CLIP zero-shot classification."""
         try:
-            self._ensure_model()
-            if _MODEL is None:
-                logger.warning("⚠️ ResNet50 model not available for landmark detection")
+            from app.core.vision.clip_model import classify_image
+
+            results = classify_image(filepath, _ALL_PROMPTS, top_k=10)
+            if not results:
+                logger.warning("⚠️ CLIP landmark detection returned no results")
                 return None
 
-            # Step 1: Classify image with ResNet50
-            predictions = self._classify_image(filepath)
-            if not predictions:
+            # Separate landmark vs object matches above threshold
+            landmark_matches = []
+            object_hints = []
+
+            for r in results:
+                meta = _PROMPT_INDEX.get(r["label"])
+                if meta is None or r["score"] < self.SCORE_THRESHOLD:
+                    continue
+
+                weighted_conf = round(float(r["score"]) * meta["weight"], 4)
+
+                if "hint" in meta:      # object prompt
+                    object_hints.append({
+                        "class": meta["prompt"],
+                        "hint": meta["hint"],
+                        "probability": round(r["score"], 4),
+                        "confidence": weighted_conf,
+                    })
+                else:                   # landmark prompt
+                    landmark_matches.append({
+                        "class": meta["prompt"],
+                        "type": meta["type"],
+                        "context": meta["context"],
+                        "probability": round(r["score"], 4),
+                        "weight": meta["weight"],
+                        "confidence": weighted_conf,
+                    })
+
+            if not landmark_matches and not object_hints:
+                logger.info("🏛️ No landmarks or place-type objects detected by CLIP")
                 return None
 
-            # Step 2: Find landmark and geographic matches
-            landmark_matches = self._match_landmarks(predictions)
-            object_hints = self._match_object_hints(predictions)
-
-            # Step 3: OpenCV visual analysis for additional context
+            # Visual features (OpenCV, optional enrichment)
             visual_features = self._analyze_visual_features(filepath)
 
-            # Step 4: Build result
-            if not landmark_matches and not object_hints:
-                logger.info("🏛️ No landmarks or place-type objects detected")
-                return None
-
             return self._build_result(
-                landmark_matches, object_hints, visual_features, predictions
+                landmark_matches, object_hints, visual_features, results
             )
 
         except Exception as e:
             logger.error(f"Landmark detection failed: {e}")
             return None
 
-    def _classify_image(self, filepath: str) -> List[Dict[str, Any]]:
-        """Classify image using ResNet50 and return top predictions."""
-        import torch
-        from PIL import Image
-
-        try:
-            img = Image.open(filepath).convert("RGB")
-            batch = _PREPROCESS(img).unsqueeze(0)
-
-            with torch.no_grad():
-                output = _MODEL(batch)
-                probabilities = torch.nn.functional.softmax(output[0], dim=0)
-
-            # Get top 20 predictions
-            top_probs, top_indices = torch.topk(probabilities, 20)
-
-            results = []
-            for prob, idx in zip(top_probs, top_indices):
-                class_name = _CATEGORIES[idx.item()]
-                results.append({
-                    "class": class_name,
-                    "class_id": idx.item(),
-                    "probability": float(prob.item()),
-                })
-
-            logger.info(
-                f"🧠 Top-3 predictions: "
-                f"{results[0]['class']} ({results[0]['probability']:.1%}), "
-                f"{results[1]['class']} ({results[1]['probability']:.1%}), "
-                f"{results[2]['class']} ({results[2]['probability']:.1%})"
-            )
-
-            return results
-
-        except Exception as e:
-            logger.error(f"Image classification failed: {e}")
-            return []
-
-    @staticmethod
-    def _match_landmarks(predictions: List[Dict]) -> List[Dict[str, Any]]:
-        """Match predictions against known landmark/place classes."""
-        matches = []
-        for pred in predictions:
-            class_name = pred["class"]
-            if class_name in LANDMARK_CLASSES:
-                mapping = LANDMARK_CLASSES[class_name]
-                confidence = float(pred["probability"]) * mapping["weight"]
-                matches.append({
-                    "class": class_name,
-                    "type": mapping["type"],
-                    "context": mapping["context"],
-                    "probability": float(pred["probability"]),
-                    "weight": mapping["weight"],
-                    "confidence": round(confidence, 4),
-                })
-
-        matches.sort(key=lambda x: x["confidence"], reverse=True)
-        return matches
-
-    @staticmethod
-    def _match_object_hints(predictions: List[Dict]) -> List[Dict[str, Any]]:
-        """Match predictions against objects that give geographic hints."""
-        hints = []
-        for pred in predictions:
-            class_name = pred["class"]
-            if class_name in OBJECT_GEO_HINTS:
-                mapping = OBJECT_GEO_HINTS[class_name]
-                confidence = float(pred["probability"]) * mapping["weight"]
-                hints.append({
-                    "class": class_name,
-                    "hint": mapping["hint"],
-                    "probability": float(pred["probability"]),
-                    "confidence": round(confidence, 4),
-                })
-
-        hints.sort(key=lambda x: x["confidence"], reverse=True)
-        return hints
-
+    # ── OpenCV visual features (unchanged helper) ───────────────
     @staticmethod
     def _analyze_visual_features(filepath: str) -> Dict[str, Any]:
-        """
-        Analyze visual features with OpenCV for additional context.
-
-        Extracts: dominant colors, edge density, sky presence, texture.
-        """
+        """Edge density, sky presence, dominant colours via OpenCV."""
         try:
             import cv2
             import numpy as np
@@ -281,18 +173,15 @@ class LandmarkDetector:
 
             hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
 
-            # Edge density (high = urban/structured, low = natural)
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             edges = cv2.Canny(gray, 50, 150)
             edge_density = float(np.sum(edges > 0) / edges.size)
 
-            # Sky detection (top 20%)
-            top_strip = hsv[:int(hsv.shape[0] * 0.2), :, :]
+            top_strip = hsv[: int(hsv.shape[0] * 0.2), :, :]
             avg_sat_top = float(np.mean(top_strip[:, :, 1]))
             avg_val_top = float(np.mean(top_strip[:, :, 2]))
             has_sky = avg_val_top > 120 and avg_sat_top < 100
 
-            # Color analysis
             avg_s = float(np.mean(hsv[:, :, 1]))
             avg_v = float(np.mean(hsv[:, :, 2]))
 
@@ -322,21 +211,21 @@ class LandmarkDetector:
                 "environment": environment,
                 "avg_brightness": round(avg_v, 1),
             }
-
         except ImportError:
             return {}
         except Exception as e:
             logger.warning(f"Visual feature analysis failed: {e}")
             return {}
 
+    # ── Result builder ──────────────────────────────────────────
     @staticmethod
     def _build_result(
         landmark_matches: List[Dict],
         object_hints: List[Dict],
         visual_features: Dict,
-        predictions: List[Dict],
+        raw_results: List[Dict],
     ) -> Dict[str, Any]:
-        """Build the final landmark detection result."""
+        """Build the final landmark detection result (same shape as before)."""
 
         best_landmark = landmark_matches[0] if landmark_matches else None
         best_hint = object_hints[0] if object_hints else None
@@ -352,8 +241,7 @@ class LandmarkDetector:
         else:
             return None
 
-        # Cap confidence — local models less precise than APIs
-        capped_confidence = min(float(primary_confidence), 0.75)
+        capped_confidence = min(float(primary_confidence), 0.85)
 
         all_detections = []
         for lm in landmark_matches[:5]:
@@ -371,12 +259,12 @@ class LandmarkDetector:
             })
 
         top_predictions = [
-            {"class": p["class"], "probability": round(p["probability"], 4)}
-            for p in predictions[:5]
+            {"class": r["label"], "probability": round(r["score"], 4)}
+            for r in raw_results[:5]
         ]
 
         result = {
-            "source": "opencv_landmark_detection",
+            "source": "clip_landmark_detection",
             "landmark_name": primary_name,
             "confidence": capped_confidence,
             "geographic_context": primary_context,
@@ -389,7 +277,7 @@ class LandmarkDetector:
         }
 
         logger.info(
-            f"🏛️ Landmark detected: '{primary_name}' "
+            f"🏛️ CLIP landmark: '{primary_name}' "
             f"(confidence: {capped_confidence:.1%}, "
             f"context: {primary_context})"
         )

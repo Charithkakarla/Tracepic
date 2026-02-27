@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     # Tesseract OCR
     TESSERACT_PATH: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
+    # Grok AI (xAI) — set via GROK_API_KEY in .env
+    GROK_API_KEY: str = ""
+
     # Geocoding
     GEOCODING_USER_AGENT: str = "geotrace-intelligence"
 

@@ -21,6 +21,7 @@ import SignalRadarChart from '../components/dashboard/RadarChart'
 import TimelineSlider from '../components/dashboard/TimelineSlider'
 import FaceClusterPanel from '../components/dashboard/FaceClusterPanel'
 import SuspiciousJumpPanel from '../components/dashboard/SuspiciousJumpPanel'
+import { useNotifications } from '../context/NotificationContext'
 
 /**
  * Dashboard - Main intelligence dashboard page
@@ -39,6 +40,7 @@ export default function Dashboard({ onAnalysisComplete }) {
   const [sessionId, setSessionId] = useState(null)
   const [loading, setLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState(null)
+  const { push: notify } = useNotifications()
 
   // Current selected result
   const analysisResult = allResults[selectedIndex] || null
@@ -50,6 +52,7 @@ export default function Dashboard({ onAnalysisComplete }) {
     setSelectedIndex(0)
     setErrorMsg(null)
     setSessionId(null)
+    notify({ type: 'info', title: 'Analysis Started', message: 'Processing uploaded images through intelligence pipeline...' })
 
     try {
       if (uploadResult.type === 'single') {
@@ -70,12 +73,21 @@ export default function Dashboard({ onAnalysisComplete }) {
           const errBody = await res.text()
           console.error('Analysis API error:', res.status, errBody)
           setErrorMsg(`Analysis failed (HTTP ${res.status}). Please try again.`)
+          notify({ type: 'warning', title: 'Analysis Failed', message: `Single image analysis returned HTTP ${res.status}` })
           return
         }
 
         const data = await res.json()
         setAllResults([data])
         setSelectedIndex(0)
+
+        // Notify about analysis result
+        const conf = data.confidence?.overall ? `${(data.confidence.overall * 100).toFixed(0)}%` : 'N/A'
+        const loc = data.location?.address || data.location?.city || 'Unknown'
+        notify({ type: 'success', title: 'Analysis Complete', message: `${data.filename} — ${loc} (${conf} confidence)` })
+        if (data.location?.landmark_name) {
+          notify({ type: 'info', title: 'Landmark Detected', message: `${data.location.landmark_name} identified via CLIP` })
+        }
 
         // Build waypoint if GPS found (from metadata or location.coordinates)
         const gpsLat = data.metadata?.gps_latitude || data.location?.coordinates?.latitude
@@ -119,6 +131,10 @@ export default function Dashboard({ onAnalysisComplete }) {
             const data = await res.json()
             results.push(data)
 
+            // Notify per-image progress
+            const pct = Math.round(((i + 1) / images.length) * 100)
+            notify({ type: 'info', title: `Analyzing ${i + 1}/${images.length}`, message: `${data.filename} — ${data.location?.address || 'location pending'} (${pct}%)` })
+
             // Add waypoint — include ALL images, even without GPS
             const gpsLat = data.metadata?.gps_latitude || data.location?.coordinates?.latitude
             const gpsLon = data.metadata?.gps_longitude || data.location?.coordinates?.longitude
@@ -152,6 +168,19 @@ export default function Dashboard({ onAnalysisComplete }) {
         setAllResults(results)
         setSelectedIndex(0)
 
+        // Notify batch completion
+        const avgConf = results.length > 0
+          ? (results.reduce((s, r) => s + (r.confidence?.overall || 0), 0) / results.length * 100).toFixed(0)
+          : 0
+        const gpsCount = allWaypoints.filter(w => w.has_gps).length
+        notify({ type: 'success', title: 'Batch Analysis Complete', message: `${results.length} images analyzed — ${avgConf}% avg confidence, ${gpsCount} GPS points found` })
+
+        // Check for landmarks
+        const landmarks = results.filter(r => r.location?.landmark_name).map(r => r.location.landmark_name)
+        if (landmarks.length > 0) {
+          notify({ type: 'info', title: 'Landmarks Detected', message: landmarks.join(', ') })
+        }
+
         // Try backend movement timeline
         if (sessionId) {
           localStorage.setItem('geotrace_session_id', sessionId)
@@ -176,6 +205,7 @@ export default function Dashboard({ onAnalysisComplete }) {
     } catch (error) {
       console.error('Analysis failed:', error)
       setErrorMsg(`Analysis error: ${error.message || 'Unknown error'}. Check that the backend is running.`)
+      notify({ type: 'warning', title: 'Analysis Error', message: error.message || 'Unknown error occurred during analysis' })
     } finally {
       setLoading(false)
     }
@@ -188,12 +218,8 @@ export default function Dashboard({ onAnalysisComplete }) {
 
   return (
     <div className="space-y-4">
-      {/* ===== TOP ROW: Upload button aligned right ===== */}
-      <div className="flex items-start justify-end">
-        <div className="w-64">
-          <ImageUploader onUploadComplete={handleUploadComplete} />
-        </div>
-      </div>
+      {/* ===== TOP ROW: Upload ===== */}
+      <ImageUploader onUploadComplete={handleUploadComplete} />
 
       {/* Loading State */}
       {loading && (

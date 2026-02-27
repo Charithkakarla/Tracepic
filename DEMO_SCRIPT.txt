@@ -1,0 +1,67 @@
+GeoTrace Intelligence — 2-Minute Demo Script
+============================================
+
+
+[0:00 – 0:20] Problem + Solution
+----------------------------------
+"Investigators today use five different tools just to verify one image — EXIF readers, reverse search, GPS maps, OCR, face tools — none connected. GeoTrace Intelligence replaces all of that. One upload, one pipeline, full geospatial intelligence — built on React, FastAPI, and a stack of AI models running in parallel."
+
+
+[0:20 – 0:40] Upload + Auto-Convert
+--------------------------------------
+Show: Drag images onto the dashboard
+
+"Drop any image — including HEIC straight from iPhone. FastAPI receives it, pillow-heif auto-converts it to JPG, and a Framer Motion toast confirms the upload instantly via React Context."
+
+
+[0:40 – 1:10] Analysis Pipeline
+----------------------------------
+Show: Click Analyze, watch cards populate
+
+"One click runs the full pipeline in parallel — Apache Tika and EXIF extraction for metadata and GPS, CLIP ViT-B/32 for scene and landmark matching, YOLOv8n for object detection, Tesseract OCR for visible text. A geospatial agent fuses every signal, weights them, geocodes via Nominatim, and delivers a confidence-scored location with a full reasoning chain. GPS direct hits 95% confidence. AI inference from CLIP and OCR handles cases where metadata is stripped."
+
+
+[1:10 – 1:25] Movement Analysis
+----------------------------------
+Show: Click Movement Analysis, browse image strip
+
+"The Movement page shows the step-by-step reasoning per image — which model fired, what it found, what weight it carried. Across multiple images, the movement service flags suspicious location jumps that suggest GPS spoofing or manipulated metadata."
+
+
+[1:25 – 1:38] Reports + Chat
+-------------------------------
+Show: Open Reports → Export JSON, then switch to Chat and type a question
+
+"Reports are pulled from PostgreSQL via asyncpg and exported as structured JSON. The AI chat is powered by Groq's LLaMA 3.3 70B — grounded in your actual session data through a RAG pipeline, not guesswork."
+
+
+[1:38 – 1:50] Notifications
+------------------------------
+Show: Bell dropdown + toast firing
+
+"Every action — upload, analysis, report — fires a real-time toast and logs to the notification history. All driven by React Context with Framer Motion animations."
+
+
+[1:50 – 2:00] Close
+----------------------
+"React · FastAPI · CLIP · YOLOv8 · Tesseract · Tika · LLaMA 3.3 · PostgreSQL. Upload a photo. Get the full picture. That's GeoTrace."
+
+
+============================================
+Tech Stack Reference
+============================================
+
+Layer                    Technology
+-----------------------  --------------------------------
+Frontend UI              React 19, Vite 6, Tailwind CSS 4
+Animations & Toasts      Framer Motion
+State / Notifications    React Context API
+Backend API              FastAPI, Python 3.12, Uvicorn
+Metadata Extraction      Apache Tika, Custom EXIF Parser
+Visual AI                OpenAI CLIP ViT-B/32
+Object Detection         YOLOv8n
+OCR                      Tesseract v5
+Geocoding                Nominatim (OpenStreetMap)
+AI Chat                  Groq API · LLaMA 3.3 70B (RAG)
+Database                 PostgreSQL + asyncpg
+Image Format Support     pillow-heif, PIL

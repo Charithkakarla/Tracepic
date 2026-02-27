@@ -148,7 +148,7 @@ class AnalysisService:
         - coordinates: {latitude, longitude}
         - scene_type, geographic_context (from fallback)
         - timezone_offset, timezone_region (from device context)
-        - landmark_name, all_landmarks, visual_features (from ResNet50)
+        - landmark_name, all_landmarks, visual_features (from CLIP)
         - source
         """
         location = {

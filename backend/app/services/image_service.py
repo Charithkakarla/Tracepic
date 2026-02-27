@@ -12,6 +12,19 @@ from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    HEIF_SUPPORT = True
+except ImportError:
+    HEIF_SUPPORT = False
+
+try:
+    from PIL import Image as PILImage
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
 from app.config import settings
 from app.models.image_schema import ImageRecord
 from app.utils.logger import logger
@@ -48,6 +61,17 @@ class ImageService:
 
         with open(filepath, "wb") as f:
             f.write(content)
+
+        # Auto-convert HEIC/HEIF to JPG for browser compatibility
+        if ext.lower() in ('.heic', '.heif') and HEIF_SUPPORT and PIL_AVAILABLE:
+            try:
+                jpg_path = os.path.join(settings.UPLOAD_DIR, f"{image_id}.jpg")
+                img = PILImage.open(filepath)
+                img = img.convert('RGB')
+                img.save(jpg_path, 'JPEG', quality=85)
+                logger.info(f"Auto-converted {ext} to JPG: {image_id}")
+            except Exception as conv_err:
+                logger.warning(f"HEIC conversion failed for {image_id}: {conv_err}")
 
         # Create database record
         record = ImageRecord(
